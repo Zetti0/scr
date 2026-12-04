@@ -1,18 +1,19 @@
--- language: Luau, file: chest_tween.lua
+-- language: Luau, file: chest_tween_v2.lua
 -- target: cópia antiga de Blox Fruits com Workspace.Chests (Chest1..Chest3)
--- coleta baús via tween suave, velocidade ajustável em UI
+-- coleta nearest-first: baús próximos primeiro, longes depois; velocidade ajustável
 
-local Players    = game:GetService("Players")
+local Players      = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
-local RunService = game:GetService("RunService")
-local LP         = Players.LocalPlayer
-local Chests     = workspace:WaitForChild("Chests")
+local UIS          = game:GetService("UserInputService")
+local LP           = Players.LocalPlayer
+local Chests       = workspace:WaitForChild("Chests")
 
 -- ============ ESTADO ============
-local running   = false
-local speed     = 2.0       -- studs por segundo (velocidade base do tween)
+local running    = false
+local speed      = 2.0
 local currentTween
-local visited   = {}
+local visited    = {}       -- [obj] = tick() da última coleta
+local VISIT_TTL  = 30       -- segundos antes de considerar o baú de novo
 
 -- ============ HELPERS ============
 
@@ -21,12 +22,12 @@ local function getHRP()
     return char and char:FindFirstChild("HumanoidRootPart")
 end
 
--- filtra só Chest1 / Chest2 / Chest3
+-- filtra só Chest1..Chest3, retorna {obj, part}
 local function listChests()
     local out = {}
     for _, obj in ipairs(Chests:GetChildren()) do
         if obj.Name:match("^Chest[123]$") then
-            local part = obj:FindFirstChild("Root") 
+            local part = obj:FindFirstChild("Root")
                       or obj:FindFirstChild("Handle")
                       or (obj:IsA("BasePart") and obj)
                       or obj.PrimaryPart
@@ -35,8 +36,45 @@ local function listChests()
             end
         end
     end
-    table.sort(out, function(a, b) return a.obj.Name < b.obj.Name end)
     return out
+end
+
+-- marca visitado e limpa expirados
+local function markVisited(obj)
+    visited[obj] = tick()
+end
+
+local function pruneVisited()
+    local now = tick()
+    for obj, t in pairs(visited) do
+        if now - t > VISIT_TTL then
+            visited[obj] = nil
+        end
+        -- se o baú sumiu do Workspace, remove da tabela
+        if not obj.Parent then
+            visited[obj] = nil
+        end
+    end
+end
+
+-- retorna baús não visitados, ordenados por distância ao HRP
+-- se todos foram visitados, retorna todos (fallback após TTL)
+local function sortedByDistance(fromPos)
+    local all = listChests()
+    local fresh = {}
+    for _, c in ipairs(all) do
+        if not visited[c.obj] then
+            fresh[#fresh+1] = c
+        end
+    end
+    local pool = (#fresh > 0) and fresh or all
+
+    table.sort(pool, function(a, b)
+        local da = (a.part.Position - fromPos).Magnitude
+        local db = (b.part.Position - fromPos).Magnitude
+        return da < db
+    end)
+    return pool
 end
 
 local function stopTween()
@@ -46,86 +84,88 @@ local function stopTween()
     end
 end
 
--- tween do HRP até a posição alvo, com duração baseada em distância/velocidade
 local function tweenTo(targetCFrame)
     local hrp = getHRP()
     if not hrp then return false end
 
     stopTween()
 
-    local dist = (hrp.Position - targetCFrame.Position).Magnitude
-    local duration = math.clamp(dist / speed, 0.15, 8)
+    local dist     = (hrp.Position - targetCFrame.Position).Magnitude
+    local duration = math.clamp(dist / speed, 0.12, 10)
+    local goal     = targetCFrame + Vector3.new(0, 3, 0)
 
-    local info = TweenInfo.new(
-        duration,
-        Enum.EasingStyle.Linear,
-        Enum.EasingDirection.Out
+    currentTween = TweenService:Create(
+        hrp,
+        TweenInfo.new(duration, Enum.EasingStyle.Linear),
+        {CFrame = goal}
     )
-
-    -- ancora um pouco acima do baú para não travar no hitbox
-    local goal = targetCFrame + Vector3.new(0, 3, 0)
-
-    currentTween = TweenService:Create(hrp, info, {CFrame = goal})
     currentTween:Play()
 
-    local finished = false
-    currentTween.Completed:Connect(function(state)
-        if state == Enum.PlaybackState.Completed then
-            finished = true
-        end
+    local done = false
+    local conn
+    conn = currentTween.Completed:Connect(function(state)
+        if state == Enum.PlaybackState.Completed then done = true end
+        conn:Disconnect()
     end)
 
-    -- espera o tween ou aborta se parar
     local t0 = tick()
-    while not finished and running do
-        task.wait(0.05)
+    while not done and running do
+        task.wait(0.03)
         if tick() - t0 > duration + 2 then break end
     end
 
     return true
 end
 
--- toca no baú para coletar (clique virtual)
 local function collect()
     local VIM = game:GetService("VirtualInputManager")
     VIM:SendMouseButtonEvent(0, 0, 0, true, game, 0)
-    task.wait(0.05)
+    task.wait(0.04)
     VIM:SendMouseButtonEvent(0, 0, 0, false, game, 0)
-    task.wait(0.1)
+    task.wait(0.08)
 end
 
 -- ============ LOOP ============
 
 local function runLoop()
     while running do
-        local chests = listChests()
-        if #chests == 0 then
+        local hrp = getHRP()
+        if not hrp then task.wait(0.5) continue end
+
+        pruneVisited()
+
+        -- re-ordena a cada iteração: sempre o mais próximo do ponto ATUAL
+        local pool = sortedByDistance(hrp.Position)
+        if #pool == 0 then
             task.wait(1)
             continue
         end
 
-        for _, c in ipairs(chests) do
-            if not running then break end
-            tweenTo(c.part.CFrame)
-            collect()
-            task.wait(0.2)
-        end
+        local target = pool[1]
+        local dist   = (target.part.Position - hrp.Position).Magnitude
 
-        -- pequena pausa entre ciclos para não spammar
-        task.wait(0.5)
+        -- log discreto no console: qual baú, quão longe
+        print(string.format("[chest] %s  %.0f studs  (%d na fila)",
+            target.obj.Name, dist, #pool))
+
+        tweenTo(target.part.CFrame)
+        collect()
+        markVisited(target.obj)
+
+        task.wait(0.1)
     end
 end
 
 -- ============ UI ============
 
 local gui = Instance.new("ScreenGui")
-gui.Name = "ChestTween"
+gui.Name = "ChestTweenV2"
 gui.ResetOnSpawn = false
 gui.IgnoreGuiInset = true
 gui.Parent = game:GetService("CoreGui")
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(240, 150)
+frame.Size = UDim2.fromOffset(260, 170)
 frame.Position = UDim2.new(0, 20, 0, 20)
 frame.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
 frame.BorderSizePixel = 0
@@ -141,10 +181,10 @@ local title = Instance.new("TextLabel")
 title.Size = UDim2.new(1, -16, 0, 24)
 title.Position = UDim2.fromOffset(8, 6)
 title.BackgroundTransparency = 1
-title.Text = "Chest Tween"
+title.Text = "Chest Tween — nearest first"
 title.TextColor3 = Color3.fromRGB(230, 230, 240)
 title.Font = Enum.Font.GothamBold
-title.TextSize = 14
+title.TextSize = 13
 title.TextXAlignment = Enum.TextXAlignment.Left
 title.Parent = frame
 
@@ -180,7 +220,7 @@ sliderBg.Parent = frame
 Instance.new("UICorner", sliderBg).CornerRadius = UDim.new(1, 0)
 
 local sliderFill = Instance.new("Frame")
-sliderFill.Size = UDim2.new(0.2, 0, 1, 0)   -- speed 2.0 em range 0.5..8
+sliderFill.Size = UDim2.new(0.2, 0, 1, 0)
 sliderFill.BackgroundColor3 = Color3.fromRGB(255, 120, 80)
 sliderFill.BorderSizePixel = 0
 sliderFill.Parent = sliderBg
@@ -196,7 +236,7 @@ knob.Parent = sliderBg
 Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
 
 local status = Instance.new("TextLabel")
-status.Size = UDim2.new(1, -16, 0, 18)
+status.Size = UDim2.new(1, -16, 0, 32)
 status.Position = UDim2.fromOffset(8, 116)
 status.BackgroundTransparency = 1
 status.Text = "idle"
@@ -204,6 +244,8 @@ status.TextColor3 = Color3.fromRGB(160, 160, 175)
 status.Font = Enum.Font.Gotham
 status.TextSize = 11
 status.TextXAlignment = Enum.TextXAlignment.Left
+status.TextYAlignment = Enum.TextYAlignment.Top
+status.TextWrapped = true
 status.Parent = frame
 
 -- ============ SLIDER ============
@@ -220,8 +262,6 @@ local function updateSliderFromX(mouseX)
     knob.Position   = UDim2.new(t, 0, 0.5, 0)
     speedLabel.Text = string.format("Velocidade: %.1f", speed)
 end
-
-local UIS = game:GetService("UserInputService")
 
 knob.InputBegan:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1
@@ -258,7 +298,7 @@ btn.MouseButton1Click:Connect(function()
     if running then
         btn.Text = "Stop"
         btn.BackgroundColor3 = Color3.fromRGB(180, 80, 80)
-        status.Text = "coletando…"
+        status.Text = "coletando (near→far)…"
         task.spawn(runLoop)
     else
         stopTween()
@@ -268,6 +308,24 @@ btn.MouseButton1Click:Connect(function()
     end
 end)
 
--- log inicial: quantos baús encontrados
+-- status ao vivo: quantos baús na fila e qual é o próximo
+task.spawn(function()
+    while gui.Parent do
+        if running then
+            local hrp = getHRP()
+            if hrp then
+                local pool = sortedByDistance(hrp.Position)
+                if #pool > 0 then
+                    local d = (pool[1].part.Position - hrp.Position).Magnitude
+                    status.Text = string.format("próximo: %s  (%.0f studs)\nfila: %d baús",
+                        pool[1].obj.Name, d, #pool)
+                end
+            end
+        end
+        task.wait(0.5)
+    end
+end)
+
+-- log inicial
 local n = #listChests()
-print(string.format("[chest] %d baús (Chest1..Chest3) encontrados em Workspace.Chests", n))
+print(string.format("[chest] %d baús encontrados — nearest-first ativo", n))
