@@ -2709,7 +2709,7 @@ if BF then
 	
 	local Nonquest = false
 	function CheckQuest()
-		local MyLevel = game.Players.LocalPlayer.Data.Level.Value
+		local MyLevel = game.Players.localPlayer.Level.Value
 		if FastTween then
 			if OldWorld then
 				if MyLevel == 1 or MyLevel <= 9 then -- Bandit
@@ -4979,7 +4979,7 @@ if BF then
 		spawn(function()
 			while wait() do
 				if AutoNew then
-					local MyLevel = game.Players.localPlayer.Data.Level.Value
+					local MyLevel = game.Players.localPlayer.Level.Value
 					if MyLevel >= 700 and OldWorld and AutoNew then
 						if Auto_Farm then
 							MainAutoFarmFunction:Stop()
@@ -5139,7 +5139,7 @@ if BF then
 		spawn(function()
 			while wait() do
 				if Autothird then
-					local MyLevel = game.Players.localPlayer.Data.Level.Value
+					local MyLevel = game.Players.localPlayer.Level.Value
 					if MyLevel >= 1500 and NewWorld and Autothird then
 						if Auto_Farm then
 							MainAutoFarmFunction:Stop()
