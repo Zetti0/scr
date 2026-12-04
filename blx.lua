@@ -1,8 +1,5 @@
 
-local placeId = game.PlaceId
-if placeId == 75616037906915 then
-    BF = true
-end
+BF = true
 if BF then
 	repeat wait() until game:IsLoaded()
 	if getgenv().Setting then else
