@@ -33,12 +33,10 @@ getgenv().Config = {
     NoCooldown = false,
     MaxMastery = false,
     AutoChest = false,
-    -- Auto Stats
     AutoStats = false,
     Stats = { Melee = true, Defense = true, Sword = false, Gun = false, ["Blox Fruit"] = false }
 }
 
--- Salvar / Carregar Configs
 local CONFIG_FILE = "anon_hub_config.json"
 local function SaveConfig()
     if writefile then pcall(function() writefile(CONFIG_FILE, HttpService:JSONEncode(getgenv().Config)) end) end
@@ -53,7 +51,6 @@ local function LoadConfig()
 end
 LoadConfig()
 
--- Variáveis de Controle
 local currentQuestKey, startedQuestKey = nil, nil
 local currentEnemyName = nil
 local lastQuestTry = 0
@@ -67,7 +64,6 @@ if QuestEvent then
     end)
 end
 
--- Funções de Utilidade
 local function GetToolsList()
     local list = {}
     local backpack = LocalPlayer:FindFirstChild("Backpack")
@@ -103,14 +99,13 @@ local function GetValue(name, default)
 end
 
 -- ==========================================
--- LÓGICA DE QUESTS
+-- LÓGICA DE QUESTS E MOVIMENTAÇÃO
 -- ==========================================
 local function GetBestQuest()
     if not QuestsData then return nil end
     local level = GetValue("Level", 1)
     local best = nil
     local maxLevel = game.PlaceId == 75616037906915 and 675 or math.huge
-
     for group, quests in pairs(QuestsData) do
         if type(quests) == "table" and group ~= "BartiloQuest" then
             for index, quest in ipairs(quests) do
@@ -144,38 +139,43 @@ local function StartQuest(quest)
     end)
 end
 
+-- Pega a posição de spawn do mob no mapa
+local function GetSpawnPosition(name)
+    local origin = workspace:FindFirstChild("_WorldOrigin")
+    local spawns = origin and origin:FindFirstChild("EnemySpawns")
+    if not spawns then return nil end
+    local fallback
+    for _, obj in ipairs(spawns:GetDescendants()) do
+        if obj:IsA("BasePart") or obj:IsA("Attachment") then
+            local pos = obj:IsA("Attachment") and obj.WorldPosition or obj.Position
+            if obj.Name == name then return pos end
+            if string.find(string.lower(obj.Name), string.lower(name), 1, true) then fallback = pos end
+        end
+    end
+    return fallback
+end
+
 -- ==========================================
 -- LÓGICA DE AUTO STATS
 -- ==========================================
 local STATS_LIST = {"Melee", "Defense", "Sword", "Gun", "Blox Fruit"}
-
 local function AutoAllocateStats()
     local points = GetValue("AvailablePoints", 0)
     if points <= 0 then return end
-
     local level = GetValue("Level", 1)
     local maxStat = math.max(750, level)
     local selected = {}
-    
     for _, name in ipairs(STATS_LIST) do
-        if getgenv().Config.Stats[name] and GetValue(name, 1) < maxStat then
-            table.insert(selected, name)
-        end
+        if getgenv().Config.Stats[name] and GetValue(name, 1) < maxStat then table.insert(selected, name) end
     end
-    
     if #selected == 0 then return end
-
     local remote = Remotes:FindFirstChild("RequestAddStat")
     if not remote then return end
-
-    -- Divide os pontos entre os stats selecionados
     local share = math.floor(points / #selected)
     local extra = points % #selected
     for i, name in ipairs(selected) do
         local amount = share + (i <= extra and 1 or 0)
-        if amount > 0 then
-            remote:FireServer(name, amount)
-        end
+        if amount > 0 then remote:FireServer(name, amount) end
     end
 end
 
@@ -191,7 +191,6 @@ local function AttackWithReset()
     if not hum or not tool then return end
     local remote = tool:FindFirstChild("Remote")
     if not remote or not remote:IsA("RemoteEvent") then return end
-
     for i = 1, getgenv().Config.HitsPerCycle do
         if tool.Parent ~= char then hum:EquipTool(tool) end
         remote:FireServer(combo)
@@ -250,15 +249,11 @@ local function CollectChests()
     if not hrp then return end
     local chestsFolder = workspace:FindFirstChild("Chests")
     if not chestsFolder then return end
-
     for _, chest in ipairs(chestsFolder:GetChildren()) do
         local touchPart = chest
         if not touchPart:FindFirstChildWhichIsA("TouchTransmitter") then
             for _, v in ipairs(chest:GetDescendants()) do
-                if v:IsA("BasePart") and v:FindFirstChildWhichIsA("TouchTransmitter") then
-                    touchPart = v
-                    break
-                end
+                if v:IsA("BasePart") and v:FindFirstChildWhichIsA("TouchTransmitter") then touchPart = v break end
             end
         end
         if touchPart and touchPart:IsA("BasePart") and touchPart:FindFirstChildWhichIsA("TouchTransmitter") then
@@ -304,7 +299,6 @@ task.spawn(function()
         if getgenv().Config.NoCooldown and os.clock() - lastCooldownClear > 0.5 then
             ClearCooldowns(); lastCooldownClear = os.clock()
         end
-        
         if getgenv().Config.MaxMastery then MaxMastery() end
 
         if getgenv().Config.AutoStats and os.clock() - lastStatsCheck > 2 then
@@ -324,6 +318,7 @@ task.spawn(function()
                     targetMobName = quest.Enemy
                 end
             end
+
             local mob = GetNearestMob(targetMobName)
             if mob then
                 local mobRoot = mob:FindFirstChild("HumanoidRootPart")
@@ -331,6 +326,13 @@ task.spawn(function()
                     hrp.CFrame = mobRoot.CFrame * CFrame.new(0, 3, 0)
                     hrp.AssemblyLinearVelocity = Vector3.zero
                     if not getgenv().Config.AA_Enabled then AttackWithReset() end
+                end
+            else
+                -- Se não achar o mob, vai para a posição de spawn dele!
+                local spawnPos = GetSpawnPosition(targetMobName)
+                if spawnPos then
+                    hrp.CFrame = CFrame.new(spawnPos) + Vector3.new(0, 10, 0)
+                    hrp.AssemblyLinearVelocity = Vector3.zero
                 end
             end
         elseif getgenv().Config.AA_Enabled then
@@ -346,77 +348,36 @@ end)
 local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/xHeptc/Kavo-UI-Library/main/source.lua"))()
 local Window = Library.CreateLib("ANON HUB - Pro", "DarkTheme")
 
--- Aba Farm
 local FarmTab = Window:NewTab("Farm")
 local FarmSection = FarmTab:NewSection("Auto Farm")
-
-FarmSection:NewToggle("Ativar Auto Farm", "Farm automático", function(state)
-    getgenv().Config.AF_Enabled = state; SaveConfig()
-end)
-FarmSection:NewToggle("Auto Quest (Inteligente)", "Pega a melhor quest para o seu nível", function(state)
-    getgenv().Config.AutoQuest = state; SaveConfig()
-end)
-FarmSection:NewToggle("Ignorar Boss Quests", "Pula as quests de boss (1 kill)", function(state)
-    getgenv().Config.IgnoreBoss = state; SaveConfig()
-end)
-FarmSection:NewTextBox("Nome do Mob (Manual)", "Fallback se Auto Quest estiver desligado", function(txt)
-    getgenv().Config.ManualMob = txt; SaveConfig()
-end)
+FarmSection:NewToggle("Ativar Auto Farm", "Farm automático", function(state) getgenv().Config.AF_Enabled = state; SaveConfig() end)
+FarmSection:NewToggle("Auto Quest (Inteligente)", "Pega a melhor quest para o seu nível", function(state) getgenv().Config.AutoQuest = state; SaveConfig() end)
+FarmSection:NewToggle("Ignorar Boss Quests", "Pula as quests de boss (1 kill)", function(state) getgenv().Config.IgnoreBoss = state; SaveConfig() end)
+FarmSection:NewTextBox("Nome do Mob (Manual)", "Fallback se Auto Quest estiver desligado", function(txt) getgenv().Config.ManualMob = txt; SaveConfig() end)
 
 local ChestSection = FarmTab:NewSection("Auto Chest (Distância)")
-ChestSection:NewToggle("Ativar Auto Chest", "Coleta baús usando TouchInterest (sem TP)", function(state)
-    getgenv().Config.AutoChest = state; SaveConfig()
-end)
+ChestSection:NewToggle("Ativar Auto Chest", "Coleta baús usando TouchInterest", function(state) getgenv().Config.AutoChest = state; SaveConfig() end)
 
--- NOVA ABA: Auto Stats
 local StatsTab = Window:NewTab("Stats")
 local StatsSection = StatsTab:NewSection("Distribuição de Pontos")
-
-StatsSection:NewToggle("Ativar Auto Stats", "Distribui os pontos automaticamente", function(state)
-    getgenv().Config.AutoStats = state; SaveConfig()
-end)
-
+StatsSection:NewToggle("Ativar Auto Stats", "Distribui os pontos automaticamente", function(state) getgenv().Config.AutoStats = state; SaveConfig() end)
 for _, statName in ipairs(STATS_LIST) do
-    StatsSection:NewToggle("Pontos em " .. statName, "Colocar pontos em " .. statName, function(state)
-        getgenv().Config.Stats[statName] = state
-        SaveConfig()
-    end)
+    StatsSection:NewToggle("Pontos em " .. statName, "Colocar pontos em " .. statName, function(state) getgenv().Config.Stats[statName] = state; SaveConfig() end)
 end
 
--- Aba Combate
 local CombatTab = Window:NewTab("Combate")
 local CombatSection = CombatTab:NewSection("Combate e Ataque")
+local ToolDropdown = CombatSection:NewDropdown("Selecionar Tool", "Escolha a arma", GetToolsList(), function(current) getgenv().Config.SelectedTool = current; SaveConfig() end)
+CombatSection:NewButton("Atualizar Lista de Tools", "Puxa as tools da mochila", function() ToolDropdown:Refresh(GetToolsList()) end)
+CombatSection:NewSlider("Hits por Ciclo", "Quantos hits com reset", 10, 1, function(v) getgenv().Config.HitsPerCycle = v; SaveConfig() end)
+CombatSection:NewSlider("Delay de Segurança", "0 = Automático (1 Frame)", 0.1, 0, function(v) getgenv().Config.SafetyDelay = tonumber(string.format("%.2f", v)); SaveConfig() end)
+CombatSection:NewToggle("Ativar Ataque Automático", "M1 spam com cooldown reset", function(state) getgenv().Config.AA_Enabled = state; SaveConfig() end)
+CombatSection:NewToggle("Remover Cooldown", "Limpa os atributos Cooldown_ (Skills)", function(state) getgenv().Config.NoCooldown = state; SaveConfig() end)
+CombatSection:NewToggle("Maestria Máxima", "Força 600 de maestria", function(state) getgenv().Config.MaxMastery = state; if not state then RestoreMastery() end; SaveConfig() end)
 
-local ToolDropdown = CombatSection:NewDropdown("Selecionar Tool", "Escolha a arma", GetToolsList(), function(current)
-    getgenv().Config.SelectedTool = current; SaveConfig()
-end)
-CombatSection:NewButton("Atualizar Lista de Tools", "Puxa as tools da mochila", function()
-    ToolDropdown:Refresh(GetToolsList())
-end)
-CombatSection:NewSlider("Hits por Ciclo", "Quantos hits com reset", 10, 1, function(v)
-    getgenv().Config.HitsPerCycle = v; SaveConfig()
-end)
-CombatSection:NewSlider("Delay de Segurança", "0 = Automático (1 Frame)", 0.1, 0, function(v)
-    getgenv().Config.SafetyDelay = tonumber(string.format("%.2f", v)); SaveConfig()
-end)
-CombatSection:NewToggle("Ativar Ataque Automático", "M1 spam com cooldown reset", function(state)
-    getgenv().Config.AA_Enabled = state; SaveConfig()
-end)
-CombatSection:NewToggle("Remover Cooldown", "Limpa os atributos Cooldown_ (Skills)", function(state)
-    getgenv().Config.NoCooldown = state; SaveConfig()
-end)
-CombatSection:NewToggle("Maestria Máxima", "Força 600 de maestria em todas as tools", function(state)
-    getgenv().Config.MaxMastery = state; if not state then RestoreMastery() end; SaveConfig()
-end)
-
--- Aba de Configurações
 local ConfigTab = Window:NewTab("Configurações")
 local ConfigSection = ConfigTab:NewSection("Sistema")
-ConfigSection:NewButton("Salvar Configurações", "Salva no seu executor", function()
-    SaveConfig(); print("Configurações salvas com sucesso!")
-end)
-ConfigSection:NewButton("Resetar Configurações", "Volta ao padrão", function()
-    if delfile then pcall(function() delfile(CONFIG_FILE) end) print("Configurações resetadas!") end
-end)
+ConfigSection:NewButton("Salvar Configurações", "Salva no seu executor", function() SaveConfig(); print("Configurações salvas!") end)
+ConfigSection:NewButton("Resetar Configurações", "Volta ao padrão", function() if delfile then pcall(function() delfile(CONFIG_FILE) end) print("Resetado!") end end)
 
 print("[ANON HUB] Script carregado com sucesso!")
