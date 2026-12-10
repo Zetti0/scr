@@ -1,6 +1,6 @@
 -- [[ ANON HUB - Pro ]] --
--- Combate com Cooldown Reset + Auto Farm Configurável
--- Padrão: Loadstring via GitHub
+-- Combate Avançado (Cooldown Reset + NoCooldown + MaxMastery) + Auto Farm
+-- Hospede no GitHub e use via loadstring
 
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
@@ -18,12 +18,13 @@ getgenv().Config = {
     MobName = "Desert Bandit",
     SelectedTool = "Combat",
     HitsPerCycle = 2,
-    SafetyDelay = 0.02
+    SafetyDelay = 0.02,
+    NoCooldown = false,
+    MaxMastery = false
 }
 
 -- Sistema de Salvar/Carregar (JSON)
 local CONFIG_FILE = "anon_hub_config.json"
-
 local function SaveConfig()
     if writefile then
         pcall(function() writefile(CONFIG_FILE, HttpService:JSONEncode(getgenv().Config)) end)
@@ -72,7 +73,7 @@ local function GetSelectedTool()
     return nil
 end
 
--- Lógica de Ataque com Cooldown Reset
+-- Lógica de Ataque com Reset de Cooldown
 local function AttackWithReset()
     local tool = GetSelectedTool()
     local char = LocalPlayer.Character
@@ -99,7 +100,54 @@ local function AttackWithReset()
         end
         hum:EquipTool(tool)
     end
-    combo = 1 -- Reseta o combo pro próximo ciclo
+    combo = 1
+end
+
+-- ==========================================
+-- FUNÇÕES DE REMOÇÃO DE COOLDOWN E MAESTRIA
+-- ==========================================
+local originalMastery = setmetatable({}, { __mode = "k" })
+
+local function ClearCooldowns()
+    local containers = {LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack")}
+    for _, container in pairs(containers) do
+        if container then
+            for _, tool in pairs(container:GetChildren()) do
+                if tool:IsA("Tool") then
+                    for name in pairs(tool:GetAttributes()) do
+                        if string.sub(name, 1, 9) == "Cooldown_" then
+                            tool:SetAttribute(name, nil)
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function MaxMastery()
+    local containers = {LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack")}
+    for _, container in pairs(containers) do
+        if container then
+            for _, tool in pairs(container:GetChildren()) do
+                if tool:IsA("Tool") then
+                    local m = tool:FindFirstChild("Mastery")
+                    if m and (m:IsA("NumberValue") or m:IsA("IntValue")) then
+                        if originalMastery[tool] == nil then originalMastery[tool] = m.Value end
+                        if m.Value ~= 600 then m.Value = 600 end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function RestoreMastery()
+    for tool, original in pairs(originalMastery) do
+        local m = tool:FindFirstChild("Mastery")
+        if m then m.Value = original end
+    end
+    table.clear(originalMastery)
 end
 
 -- Lógica de Farm
@@ -126,10 +174,20 @@ end
 
 -- Loop Principal
 task.spawn(function()
+    local lastCooldownClear = 0
     while true do
         local char = LocalPlayer.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         
+        -- Aplica Maestria / Cooldown
+        if getgenv().Config.NoCooldown and os.clock() - lastCooldownClear > 0.5 then
+            ClearCooldowns()
+            lastCooldownClear = os.clock()
+        end
+        if getgenv().Config.MaxMastery then
+            MaxMastery()
+        end
+
         if getgenv().Config.AF_Enabled and hrp then
             local mob = GetNearestMob()
             if mob then
@@ -150,7 +208,6 @@ end)
 -- ==========================================
 -- INTERFACE (KAVO UI)
 -- ==========================================
-
 local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/xHeptc/Kavo-UI-Library/main/source.lua"))()
 local Window = Library.CreateLib("ANON HUB - Pro", "DarkTheme")
 
@@ -198,6 +255,22 @@ end)
 
 CombatSection:NewToggle("Ativar Ataque Automático", "M1 spam com cooldown reset", function(state)
     getgenv().Config.AA_Enabled = state
+    SaveConfig()
+end)
+
+CombatSection:NewToggle("Remover Cooldown", "Limpa os atributos Cooldown_ (Skills)", function(state)
+    getgenv().Config.NoCooldown = state
+    if not state then
+        -- Se quiser restaurar os cooldowns originais, o servidor vai reaplicar naturalmente ao usar.
+    end
+    SaveConfig()
+end)
+
+CombatSection:NewToggle("Maestria Máxima", "Força 600 de maestria em todas as tools", function(state)
+    getgenv().Config.MaxMastery = state
+    if not state then
+        RestoreMastery() -- Restaura os valores originais se desligar
+    end
     SaveConfig()
 end)
 
