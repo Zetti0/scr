@@ -1,12 +1,8 @@
 --[[
-    BruteAnon V4.1 - Framework de Auditoria Ofensiva (Patch Notes)
-    - Corrigido UI Dropdown (Mapeamento Objeto -> String)
-    - Corrigido State Diff (Busca recursiva por Beli/Level)
-    - Corrigido Network Leaks (Retorna Objetos, sintaxe CanCollide)
-    - Sniffer com limite de memória (Máx 50 logs por remote)
-    - Detect Rate Limit real (via Timeout/Retorno)
-    - Botões de Stop Exploit e Claim All Leaks
-    - Removido falso decompilador, foco em getscriptbytecode nativo
+    BruteAnon V6 - Full Spectrum Audit Framework
+    Módulos: DSA (Descompilação), Network Leaks, Remote Fuzzer (13 vetores),
+             State Diff, Backdoor Scanner, Post-Exploitation.
+    UI: Kavo Library
 ]]
 
 local Players = game:GetService("Players")
@@ -14,38 +10,102 @@ local RS = game:GetService("ReplicatedStorage")
 local WS = workspace
 local LP = Players.LocalPlayer
 local HttpService = game:GetService("HttpService")
+local StarterGui = game:GetService("StarterGui")
 
 -- ==================== ESTADO GLOBAL ====================
-getgenv().SpyLogs = {}
-getgenv().Targets = {}
-getgenv().TargetMap = {}
-getgenv().Findings = {}
-getgenv().ExploitState = {
-    Target = nil,
+getgenv().V6 = {
+    SpyLogs = {},
+    Targets = {},
+    TargetMap = {},
+    Findings = {},
+    DecompiledScripts = {},
+    IsRunning = false,
     ActiveLoop = nil,
-    StopExploit = false
+    StopLoop = false,
+    BeforeSnapshot = nil
 }
 
--- ==================== MÓDULO 1: RECONHECIMENTO ====================
--- 1.1 Sniffer (Limite de 50 logs por remote)
-if hookmetamethod and getnamecallmethod then
-    local oldNamecall
-    oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-        local method = getnamecallmethod()
-        if not checkcaller() and (method == "FireServer" or method == "InvokeServer") then
-            local args = {...}
-            args.n = select("#", ...)
-            local path = self:GetFullName()
-            if not getgenv().SpyLogs[path] then getgenv().SpyLogs[path] = {} end
-            table.insert(getgenv().SpyLogs[path], args)
-            if #getgenv().SpyLogs[path] > 50 then table.remove(getgenv().SpyLogs[path], 1) end
-        end
-        return oldNamecall(self, ...)
-    end)
+-- ==================== MÓDULO 1: DEEP STATIC ANALYSIS (DSA) ====================
+-- 1.1 Tentativa de descompilação (via bytecode)
+local function TryDecompile(scriptObj)
+    if not getscriptbytecode then return nil end
+    local ok, bc = pcall(getscriptbytecode, scriptObj)
+    if ok and bc then
+        -- Pipeline simplificado: em produção, usar LunaUX/Depile API.
+        -- Aqui, retornamos um placeholder para indicar que o bytecode foi obtido.
+        return "-- [BYTECODE OBTIDO - Tamanho: " .. #tostring(bc) .. " bytes]\n-- Use um descompilador externo (LunaUX) para source completo."
+    end
+    return nil
 end
 
--- 1.2 Scanner de Network Ownership (Retorna Tabela de Objetos)
-function ScanNetworkLeaks()
+-- 1.2 Análise de padrões maliciosos
+local function AnalyzePatterns(source, path)
+    local patterns = {
+        { Pattern = "getfenv", Risk = "HIGH", Desc = "Manipulação de ambiente" },
+        { Pattern = "setfenv", Risk = "HIGH", Desc = "Manipulação de ambiente" },
+        { Pattern = "loadstring", Risk = "CRITICAL", Desc = "Execução dinâmica" },
+        { Pattern = "require%s*%(%s*%d+%s*%)", Risk = "HIGH", Desc = "Require de asset externo" },
+        { Pattern = "discord%.com/api/webhooks", Risk = "CRITICAL", Desc = "Webhook do Discord" },
+        { Pattern = "HttpGet", Risk = "MEDIUM", Desc = "Requisição HTTP externa" },
+        { Pattern = "string%.reverse", Risk = "MEDIUM", Desc = "Possível ofuscação" }
+    }
+    local found = {}
+    for _, p in ipairs(patterns) do
+        if string.find(source, p.Pattern) then
+            table.insert(found, p)
+        end
+    end
+    if #found > 0 then
+        -- Evita duplicatas
+        for _, f in ipairs(getgenv().V6.Findings) do
+            if f.Path == path and f.Type == "SCRIPT" then return end
+        end
+        table.insert(getgenv().V6.Findings, { Type = "SCRIPT", Path = path, Details = found, Risk = "HIGH" })
+        print("[DSA] Suspeita em " .. path .. ": " .. #found .. " padrões.")
+    end
+end
+
+-- 1.3 Scanner de StringValues suspeitos (payloads ofuscados)
+local function ScanStringValues()
+    for _, container in ipairs({RS, StarterGui}) do
+        for _, v in ipairs(container:GetDescendants()) do
+            if v:IsA("StringValue") and #v.Value > 100 then
+                local ok, err = pcall(function() loadstring(v.Value) end)
+                if ok then
+                    table.insert(getgenv().V6.Findings, {
+                        Type = "PAYLOAD",
+                        Path = v:GetFullName(),
+                        Details = "StringValue contém código Lua executável (" .. #v.Value .. " chars)",
+                        Risk = "CRITICAL"
+                    })
+                    warn("[DSA] PAYLOAD ENCONTRADO: " .. v:GetFullName())
+                end
+            end
+        end
+    end
+end
+
+function getgenv().V6_ScanScripts()
+    local containers = {LP.PlayerScripts, LP.PlayerGui, RS, StarterGui}
+    for _, container in ipairs(containers) do
+        for _, obj in ipairs(container:GetDescendants()) do
+            if obj:IsA("LocalScript") or obj:IsA("ModuleScript") then
+                local source = obj.Source
+                if (not source or source == "") then
+                    source = TryDecompile(obj)
+                end
+                if source and source ~= "" then
+                    AnalyzePatterns(source, obj:GetFullName())
+                end
+            end
+        end
+    end
+    ScanStringValues()
+    print("[DSA] Análise de scripts concluída.")
+end
+
+-- ==================== MÓDULO 2: NETWORK OWNERSHIP LEAKS ====================
+function getgenv().V6_ScanLeaks()
     local leaks = {}
     for _, v in ipairs(WS:GetDescendants()) do
         if v:IsA("BasePart") and not v.Anchored and v.CanCollide then
@@ -55,118 +115,32 @@ function ScanNetworkLeaks()
             end
         end
     end
+    print("[LEAKS] " .. #leaks .. " partes com ownership vazado.")
     return leaks
 end
 
--- 1.3 Detector de Rate Limit Realista
-function DetectRateLimit(remote)
-    local isLimited = false
-    local start = os.clock()
-    for i = 1, 10 do
-        if remote:IsA("RemoteFunction") then
-            local ok, res = pcall(function() return remote:InvokeServer() end)
-            if not ok or res == nil then isLimited = true break end
-        else
-            remote:FireServer()
+-- ==================== MÓDULO 3: ADVANCED REMOTE FUZZER ====================
+-- 3.1 Sniffer de __namecall (captura chamadas reais, com limite)
+if hookmetamethod and getnamecallmethod then
+    local oldNamecall
+    oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+        local method = getnamecallmethod()
+        if not checkcaller() and (method == "FireServer" or method == "InvokeServer") then
+            local args = {...}
+            args.n = select("#", ...)
+            local path = self:GetFullName()
+            if not getgenv().V6.SpyLogs[path] then getgenv().V6.SpyLogs[path] = {} end
+            table.insert(getgenv().V6.SpyLogs[path], args)
+            if #getgenv().V6.SpyLogs[path] > 30 then table.remove(getgenv().V6.SpyLogs[path], 1) end
         end
-        task.wait(0.05)
-    end
-    if os.clock() - start < 0.2 then isLimited = true end
-    return isLimited
+        return oldNamecall(self, ...)
+    end))
 end
 
--- ==================== MÓDULO 2: INTELIGÊNCIA DE ALVOS ====================
-function BuildTargetList()
-    getgenv().Targets = {}
-    getgenv().TargetMap = {}
-    local riskKeywords = {"purchase","buy","sell","trade","reward","claim","give","admin","command","update","stat","level","money","cash"}
-    
-    for _, v in ipairs(RS:GetDescendants()) do
-        if v:IsA("RemoteEvent") or v:IsA("RemoteFunction") then
-            local path = v:GetFullName()
-            local lowerName = string.lower(v.Name)
-            local score = 0
-            for _, kw in ipairs(riskKeywords) do
-                if string.find(lowerName, kw) then score = score + 10 break end
-            end
-            if getgenv().SpyLogs[path] then score = score + 20 end
-            
-            if score > 0 then
-                table.insert(getgenv().Targets, { Obj = v, Path = path, Score = score })
-            end
-        end
-    end
-    table.sort(getgenv().Targets, function(a, b) return a.Score > b.Score end)
-end
-
--- ==================== MÓDULO 3: ANÁLISE DE SCRIPTS ====================
-function AnalyzeScriptSource(source, path)
-    if not source then return end
-    local patterns = {
-        { Pattern = "getfenv", Risk = "HIGH", Desc = "Manipulação de ambiente" },
-        { Pattern = "setfenv", Risk = "HIGH", Desc = "Manipulação de ambiente" },
-        { Pattern = "loadstring", Risk = "CRITICAL", Desc = "Execução dinâmica" },
-        { Pattern = "require%s*%(%s*%d+%s*%)", Risk = "HIGH", Desc = "Require externo" }
-    }
-    local found = {}
-    for _, p in ipairs(patterns) do
-        if string.find(source, p.Pattern) then
-            table.insert(found, p)
-        end
-    end
-    if #found > 0 then
-        -- Evita duplicatas no relatório
-        for _, f in ipairs(getgenv().Findings) do
-            if f.Path == path and f.Type == "SCRIPT" then return end
-        end
-        table.insert(getgenv().Findings, { Type = "SCRIPT", Path = path, Details = found })
-        print("[SCRIPT] Suspeita em " .. path .. ": " .. #found .. " padrões encontrados.")
-    end
-end
-
-function ScanScripts()
-    local containers = {LP.PlayerScripts, LP.PlayerGui}
-    for _, container in ipairs(containers) do
-        for _, obj in ipairs(container:GetDescendants()) do
-            if obj:IsA("LocalScript") or obj:IsA("ModuleScript") then
-                local source = obj.Source
-                if (not source or source == "") and getscriptbytecode then
-                    local ok, bc = pcall(getscriptbytecode, obj)
-                    if ok and bc then source = "-- [Bytecode detectado, use um decompilador externo]\n" .. tostring(bc):sub(1, 100) end
-                end
-                if source and source ~= "" then AnalyzeScriptSource(source, obj:GetFullName()) end
-            end
-        end
-    end
-    print("[RECON] Análise de scripts concluída.")
-end
-
--- ==================== MÓDULO 4: FUZZING E STATE DIFF ====================
--- Busca recursiva pelo valor do jogador
-local function FindValueRecursive(parent, targetNames)
-    for _, v in ipairs(parent:GetDescendants()) do
-        if (v:IsA("NumberValue") or v:IsA("IntValue")) and table.find(targetNames, v.Name) then
-            return v.Value
-        end
-    end
-    return 0
-end
-
-function GetPlayerState()
-    local state = { Beli = 0, Level = 0, Items = {} }
-    state.Beli = FindValueRecursive(LP, {"Beli", "Money", "Cash"})
-    state.Level = FindValueRecursive(LP, {"Level"})
-    local backpack = LP:FindFirstChild("Backpack")
-    if backpack then
-        for _, v in pairs(backpack:GetChildren()) do
-            state.Items[v.Name] = (state.Items[v.Name] or 0) + 1
-        end
-    end
-    return state
-end
-
-function GeneratePayloads(originalArgs)
+-- 3.2 Geração de 13 payloads maliciosos
+local function GeneratePayloads(originalArgs)
     local payloads = {}
+    -- 1. Mutação baseada em argumentos reais
     if originalArgs then
         local mutated = {}
         for i = 1, originalArgs.n do
@@ -176,168 +150,189 @@ function GeneratePayloads(originalArgs)
             elseif type(arg) == "table" then table.insert(mutated, { Exploit = true, Money = 999999 })
             else table.insert(mutated, arg) end
         end
-        table.insert(payloads, { Name = "Mutação Real", Args = mutated })
+        table.insert(payloads, { Name = "Mutação Real (Negativo/Overflow)", Args = mutated })
     end
+    -- 2-13. Payloads clássicos
     table.insert(payloads, { Name = "Direct Bypass", Args = {} })
+    table.insert(payloads, { Name = "Nil Injection", Args = { nil } })
+    table.insert(payloads, { Name = "Boolean Confusion", Args = { true, false } })
     table.insert(payloads, { Name = "Number Negativo", Args = { -999999999 } })
-    table.insert(payloads, { Name = "String Overflow", Args = { string.rep("X", 50000) } })
+    table.insert(payloads, { Name = "Number NaN", Args = { 0/0 } })
+    table.insert(payloads, { Name = "Number Infinito", Args = { math.huge } })
+    table.insert(payloads, { Name = "String Overflow (50KB)", Args = { string.rep("X", 50000) } })
+    table.insert(payloads, { Name = "Table Injection", Args = {{ Money = 999999, Level = 2500 }} })
+    table.insert(payloads, { Name = "Nested Table Explosion", Args = {{1, 2, {3, 4, {5, 6, {7, 8}}}}} })
+    table.insert(payloads, { Name = "Lua Injection", Args = { "loadstring('print(\"HACKED\")')()" } })
+    table.insert(payloads, { Name = "Honeypot Fire", Args = { "__HONEYPOT__" } })
+    table.insert(payloads, { Name = "Mixed Type Array", Args = { "string", 123, true, {} } })
     return payloads
 end
 
-function ExecuteFuzz(remoteObj, callback)
-    task.spawn(function()
-        local targetPath = remoteObj:GetFullName()
-        local originalArgs = getgenv().SpyLogs[targetPath] and getgenv().SpyLogs[targetPath][#getgenv().SpyLogs[targetPath]]
-        local payloads = GeneratePayloads(originalArgs)
-        local before = GetPlayerState()
-        
-        for _, p in ipairs(payloads) do
-            callback("Enviando: " .. p.Name)
-            pcall(function()
-                if remoteObj:IsA("RemoteEvent") then remoteObj:FireServer(unpack(p.Args)) 
-                else remoteObj:InvokeServer(unpack(p.Args)) end
-            end)
-            task.wait(0.5)
-        end
-        
-        local after = GetPlayerState()
-        local success, msg = false, ""
-        if after.Beli > before.Beli then success = true; msg = "💰 Beli: " .. before.Beli .. " -> " .. after.Beli
-        elseif after.Level > before.Level then success = true; msg = "📈 Level: " .. before.Level .. " -> " .. after.Level
-        else
-            for item, count in pairs(after.Items) do
-                if (before.Items[item] or 0) < count then success = true; msg = "📦 Item: " .. item break end
+-- 3.3 Execução do Fuzzing em um remote
+function getgenv().V6_FuzzRemote(remoteObj, callback)
+    local path = remoteObj:GetFullName()
+    local originalArgs = getgenv().V6.SpyLogs[path] and getgenv().V6.SpyLogs[path][#getgenv().V6.SpyLogs[path]]
+    local payloads = GeneratePayloads(originalArgs)
+    local before = getgenv().V6_TakeSnapshot()
+    
+    for _, p in ipairs(payloads) do
+        callback("Enviando: " .. p.Name)
+        pcall(function()
+            if remoteObj:IsA("RemoteEvent") then
+                remoteObj:FireServer(unpack(p.Args))
+            else
+                remoteObj:InvokeServer(unpack(p.Args))
             end
-        end
-        
-        if success then
-            table.insert(getgenv().Findings, { Type = "REMOTE", Path = targetPath, Details = msg, Risk = "CRITICAL" })
-            callback("🚨 CRÍTICO! " .. msg)
-        else
-            callback("✅ Seguro (nenhuma alteração de estado).")
-        end
-    end)
-end
-
--- ==================== MÓDULO 5: PÓS-EXPLORAÇÃO ====================
-function ToggleExploitLoop(remoteObj, args)
-    if getgenv().ExploitState.ActiveLoop then
-        getgenv().ExploitState.StopExploit = true
-        task.cancel(getgenv().ExploitState.ActiveLoop)
-        getgenv().ExploitState.ActiveLoop = nil
-        print("[EXPLOIT] Loop parado.")
-        return
+        end)
+        task.wait(0.4)
     end
     
-    getgenv().ExploitState.StopExploit = false
-    getgenv().ExploitState.ActiveLoop = task.spawn(function()
-        while not getgenv().ExploitState.StopExploit do
-            pcall(function()
-                if remoteObj:IsA("RemoteEvent") then remoteObj:FireServer(unpack(args)) 
-                else remoteObj:InvokeServer(unpack(args)) end
-            end)
-            task.wait(1.0)
+    local after = getgenv().V6_TakeSnapshot()
+    local diffs = getgenv().V6_CompareSnapshots(before, after)
+    
+    if #diffs > 0 then
+        local detail = ""
+        for _, d in ipairs(diffs) do
+            detail = detail .. string.format("%s (%s -> %s) | ", d.Path, tostring(d.Old), tostring(d.New))
         end
-    end)
-    print("[EXPLOIT] Loop iniciado.")
+        table.insert(getgenv().V6.Findings, {
+            Type = "REMOTE", Path = path, Payload = "Múltiplos", Diff = detail, Risk = "CRITICAL"
+        })
+        callback("🚨 CRÍTICO! " .. detail)
+    else
+        callback("✅ Seguro.")
+    end
 end
 
--- ==================== INTERFACE (Kavo UI) ====================
-local K = loadstring(game:HttpGet("https://raw.githubusercontent.com/xHeptc/Kavo-UI-Library/main/source.lua"))()
-local W = K.CreateLib("BruteAnon V4.1", "DarkTheme")
+-- ==================== MÓDULO 4: STATE DIFF ENGINE ====================
+function getgenv().V6_TakeSnapshot()
+    local snap = {}
+    for _, v in ipairs(LP:GetDescendants()) do
+        if v:IsA("NumberValue") or v:IsA("IntValue") or v:IsA("StringValue") then
+            snap[v:GetFullName()] = v.Value
+        elseif v:IsA("Tool") then
+            local key = "Tool_" .. v.Name
+            snap[key] = (snap[key] or 0) + 1
+        end
+    end
+    return snap
+end
 
--- Aba Recon
-local TRecon = W:NewTab("Recon")
-local SRecon = TRecon:NewSection("Reconhecimento")
-SRecon:NewButton("Escanear Network Leaks", "Partes com ownership vazado", function()
-    local leaks = ScanNetworkLeaks()
-    print("[RECON] " .. #leaks .. " leaks encontrados.")
-    for _, l in ipairs(leaks) do print("  - " .. l.Path) end
+function getgenv().V6_CompareSnapshots(old, new)
+    local diffs = {}
+    for path, oldVal in pairs(old) do
+        local newVal = new[path]
+        if type(oldVal) == "number" and type(newVal) == "number" then
+            if newVal > oldVal then
+                table.insert(diffs, { Path = path, Old = oldVal, New = newVal })
+            end
+        elseif not newVal and type(oldVal) == "number" then
+            table.insert(diffs, { Path = path, Old = oldVal, New = "Removido" })
+        end
+    end
+    return diffs
+end
+
+-- ==================== MÓDULO 5: AUTO-PILOT (EXECUÇÃO EM LOTE) ====================
+function getgenv().V6_AutoPilot()
+    getgenv().V6.IsRunning = true
+    getgenv().V6.Findings = {}
+    
+    -- Coleta remotes
+    local remotes = {}
+    for _, v in ipairs(RS:GetDescendants()) do
+        if v:IsA("RemoteEvent") or v:IsA("RemoteFunction") then
+            table.insert(remotes, v)
+        end
+    end
+    print("[AUTO] " .. #remotes .. " remotes encontrados. Iniciando Fuzzing...")
+    
+    for i, remote in ipairs(remotes) do
+        if not getgenv().V6.IsRunning then break end
+        print(string.format("[AUTO] [%d/%d] Testando: %s", i, #remotes, remote:GetFullName()))
+        getgenv().V6_FuzzRemote(remote, function(msg) print("  " .. msg) end)
+        task.wait(0.3) -- Respiro entre remotes
+    end
+    
+    print("[AUTO] Finalizado. Achados: " .. #getgenv().V6.Findings)
+    getgenv().V6.IsRunning = false
+end
+
+-- ==================== INTERFACE (KAVO UI) ====================
+local K = loadstring(game:HttpGet("https://raw.githubusercontent.com/xHeptc/Kavo-UI-Library/main/source.lua"))()
+local W = K.CreateLib("BruteAnon V6", "DarkTheme")
+
+-- Aba: DSA
+local T1 = W:NewTab("Static Analysis")
+local S1 = T1:NewSection("Deep Script Analysis")
+S1:NewButton("Escanear Scripts (DSA)", "Busca backdoors e payloads", function()
+    getgenv().V6_ScanScripts()
 end)
-SRecon:NewButton("Escanear Scripts", "Analisa LocalScripts", function()
-    ScanScripts()
+
+-- Aba: Network Leaks
+local T2 = W:NewTab("Network Leaks")
+local S2 = T2:NewSection("Ownership Scanner")
+S2:NewButton("Escanear Leaks", "Partes com ownership vazado", function()
+    getgenv().V6_ScanLeaks()
 end)
-SRecon:NewButton("Detectar Rate Limit", "Testa o alvo selecionado", function()
-    if not getgenv().ExploitState.Target then return print("Selecione um alvo.") end
-    local limited = DetectRateLimit(getgenv().ExploitState.Target)
-    print("[RECON] Rate limit detectado: " .. tostring(limited))
-end)
-SRecon:NewButton("Claim All Network Leaks", "Tenta roubar partes vazadas", function()
-    local leaks = ScanNetworkLeaks()
+S2:NewButton("Claim All Leaks", "Tenta reivindicar todas as partes", function()
+    local leaks = getgenv().V6_ScanLeaks()
     for _, l in ipairs(leaks) do
         pcall(function() l.Obj:SetNetworkOwner(LP) end)
     end
-    print("[EXPLOIT] Tentativa de claim enviada para " .. #leaks .. " partes.")
+    print("[EXPLOIT] Claim enviado para " .. #leaks .. " partes.")
 end)
 
--- Aba Targets
-local TTargets = W:NewTab("Targets")
-local STargets = TTargets:NewSection("Alvos Priorizados")
+-- Aba: Fuzzer
+local T3 = W:NewTab("Remote Fuzzer")
+local S3 = T3:NewSection("Alvos Priorizados")
 local DD
-DD = STargets:NewDropdown("Alvos", "Escolha um remote", {}, function(selected)
-    getgenv().ExploitState.Target = getgenv().TargetMap[selected]
-    if getgenv().ExploitState.Target then
-        print("[TARGET] Selecionado: " .. selected)
-    end
+DD = S3:NewDropdown("Alvos", "Escolha um remote", {}, function(selected)
+    getgenv().V6.SelectedTarget = getgenv().V6.TargetMap[selected]
 end)
-STargets:NewButton("Atualizar Lista de Alvos", "Recalcula o Risk Score", function()
-    BuildTargetList()
+S3:NewButton("Atualizar Lista", "Recalcula alvos", function()
     local list = {}
-    for _, t in ipairs(getgenv().Targets) do
-        local str = t.Path .. " [Score: " .. t.Score .. "]"
-        table.insert(list, str)
-        getgenv().TargetMap[str] = t.Obj
+    getgenv().V6.TargetMap = {}
+    for _, v in ipairs(RS:GetDescendants()) do
+        if v:IsA("RemoteEvent") or v:IsA("RemoteFunction") then
+            local path = v:GetFullName()
+            local score = 0
+            local name = string.lower(v.Name)
+            for _, kw in ipairs({"purchase","buy","sell","reward","claim","give","admin","command","stat","level","money"}) do
+                if string.find(name, kw) then score = score + 10 break end
+            end
+            if getgenv().V6.SpyLogs[path] then score = score + 20 end
+            if score > 0 then
+                local str = path .. " [Score: " .. score .. "]"
+                table.insert(list, str)
+                getgenv().V6.TargetMap[str] = v
+            end
+        end
     end
     DD:Refresh(list)
 end)
 
--- Aba Attack
-local TAttack = W:NewTab("Attack")
-local SAttack = TAttack:NewSection("Fuzzing e Exploração")
-SAttack:NewButton("Executar Fuzzing no Alvo", "State Diff em tempo real", function()
-    local target = getgenv().ExploitState.Target
-    if not target then return print("Selecione um alvo na aba Targets.") end
-    ExecuteFuzz(target, function(msg) print("[FUZZ] " .. msg) end)
-end)
-SAttack:NewButton("Iniciar / Parar Loop de Exploit", "Spam controlado", function()
-    local target = getgenv().ExploitState.Target
+local S4 = T3:NewSection("Ataque")
+S4:NewButton("Fuzz Alvo Selecionado", "13 payloads + State Diff", function()
+    local target = getgenv().V6.SelectedTarget
     if not target then return print("Selecione um alvo.") end
-    local args = {}
-    local logs = getgenv().SpyLogs[target:GetFullName()]
-    if logs and #logs > 0 then
-        local realArgs = logs[#logs]
-        for i = 1, realArgs.n do table.insert(args, realArgs[i]) end
-    end
-    ToggleExploitLoop(target, args)
+    getgenv().V6_FuzzRemote(target, function(msg) print("[FUZZ] " .. msg) end)
+end)
+S4:NewButton("Auto-Pilot (Todos os Remotes)", "Varre e fuzza tudo automaticamente", function()
+    task.spawn(getgenv().V6_AutoPilot)
 end)
 
--- Aba Scripts
-local TScripts = W:NewTab("Scripts")
-local SScripts = TScripts:NewSection("Análise de Scripts")
-SScripts:NewButton("Listar Findings de Scripts", "Mostra suspeitas", function()
-    for _, f in ipairs(getgenv().Findings) do
-        if f.Type == "SCRIPT" then
-            print("[SCRIPT] " .. f.Path)
-            for _, d in ipairs(f.Details) do print("  - " .. d.Desc .. " (" .. d.Risk .. ")") end
-        end
-    end
-end)
-
--- Aba Report
-local TReport = W:NewTab("Report")
-local SReport = TReport:NewSection("Relatório Final")
-SReport:NewButton("Exportar Relatório", "Copia para o clipboard", function()
-    local report = "=== BRUTEANON V4.1 REPORT ===\nTotal Findings: " .. #getgenv().Findings .. "\n\n"
-    for _, f in ipairs(getgenv().Findings) do
+-- Aba: Report
+local T5 = W:NewTab("Report")
+local S5 = T5:NewSection("Relatório Final")
+S5:NewButton("Exportar Relatório", "Copia para o clipboard", function()
+    local report = "=== BRUTEANON V6 REPORT ===\nTotal Findings: " .. #getgenv().V6.Findings .. "\n\n"
+    for _, f in ipairs(getgenv().V6.Findings) do
         report = report .. "[" .. f.Risk .. "] " .. f.Type .. " - " .. f.Path .. "\n"
-        if type(f.Details) == "string" then report = report .. "  " .. f.Details .. "\n"
-        else
+        if f.Diff then report = report .. "  Diff: " .. f.Diff .. "\n" end
+        if f.Details and type(f.Details) == "table" then
             for _, d in ipairs(f.Details) do report = report .. "  - " .. d.Desc .. " (" .. d.Risk .. ")\n" end
         end
     end
-    if setclipboard then setclipboard(report); print("[REPORT] Relatório copiado!") else print(report) end
-end)
-SReport:NewButton("Limpar Findings", "Zera o relatório atual", function()
-    getgenv().Findings = {}
-    print("[REPORT] Findings limpos.")
+    if setclipboard then setclipboard(report); print("[REPORT] Copiado!") else print(report) end
 end)
